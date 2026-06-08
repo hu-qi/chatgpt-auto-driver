@@ -9,6 +9,16 @@
 | **自动点击授权** | 当 ChatGPT 弹出 Allow / Always Allow 授权按钮时，自动点击同意 |
 | **自动推动对话** | 当对话停滞（无授权、无生成活动）时，自动发送"请继续完成并提交"推动对话继续 |
 
+## Demo
+
+**自动点击授权卡片：** 机器人每 2 秒扫描 ChatGPT 窗口，发现 Allow 按钮立即点击
+
+<img src="assets/demo-terminal.png" width="700" alt="自动点击 Allow 按钮的终端日志">
+
+**实际效果：** ChatGPT 在机器人驱动下自动完成了 199 次代码提交
+
+<img src="assets/demo-commits.png" width="700" alt="AtomGit 项目 199 次 commits">
+
 ## 工作机制
 
 ```
@@ -35,7 +45,7 @@
 ### 1. 编译
 
 ```bash
-git clone https://github.com/你的用户名/chatgpt-auto-driver.git
+git clone https://github.com/hu-qi/chatgpt-auto-driver.git
 cd chatgpt-auto-driver
 swiftc chatgpt_auto_driver.swift -o chatgpt_auto_driver
 ```
