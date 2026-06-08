@@ -1,0 +1,14 @@
+# 编译产物
+chatgpt_auto_driver
+
+# macOS
+.DS_Store
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Logs
+*.log
