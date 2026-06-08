@@ -13,6 +13,10 @@
 
 **自动点击授权卡片：** 机器人每 2 秒扫描 ChatGPT 窗口，发现 Allow 按钮立即点击
 
+<img src="assets/demo-chatgpt.png" width="400" alt="ChatGPT 授权卡片弹窗">
+
+**运行日志：** 终端实时显示自动点击记录
+
 <img src="assets/demo-terminal.png" width="700" alt="自动点击 Allow 按钮的终端日志">
 
 **实际效果：** ChatGPT 在机器人驱动下自动完成了 199 次代码提交
