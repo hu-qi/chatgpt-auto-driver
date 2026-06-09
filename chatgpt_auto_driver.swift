@@ -5,33 +5,44 @@ import Foundation
 // ============================================================
 // ChatGPT Auto-Driver Bot
 // 1. 自动点击 Allow 授权按钮
-// 2. 当对话完成（无授权卡片）时，自动发送"请继续完成并提交"
+// 2. 当对话完成（无授权卡片）时，自动发送推动消息
 // 按 Ctrl+C 停止
 // ============================================================
 
 guard AXIsProcessTrusted() else {
-    fputs("❌ 没有辅助功能权限\n", stderr)
+    fputs("❌ 没有辅助功能权限，请在系统设置中授权\n", stderr)
     exit(1)
 }
 
-let CHECK_INTERVAL: useconds_t = 2_000_000  // 2秒检查一次
+let CHECK_INTERVAL: useconds_t = 2_000_000  // 2秒
 let PROMPT_TEXT = "请继续完成并提交"
-let IDLE_THRESHOLD = 8  // 连续8次(16秒)没发现 Allow 且没在生成，就发消息推动
-let MIN_SEND_INTERVAL: TimeInterval = 20  // 两次自动发送最短间隔20秒
+let IDLE_THRESHOLD = 8       // 连续8次(16秒)空闲 -> 触发推动
+let MIN_SEND_INTERVAL: TimeInterval = 20     // 两次自动发送最短间隔20秒
 
 var clickCount = 0
 var sendCount = 0
 var lastSendTime: Date = .distantPast
 var idleCount = 0
 var lastActionTime = Date()
+var isRunning = true
 
-fputs("🤖 ChatGPT Auto-Driver Bot 已启动\n", stdout)
+// SIGINT (Ctrl+C) 优雅退出
+signal(SIGINT) { _ in
+    fputs("\n🛑 收到退出信号，正在停止...\n", stdout)
+    fflush(stdout)
+    isRunning = false
+}
+
+// 全局 CGEventSource（复用，避免重复创建）
+let eventSource = CGEventSource(stateID: .hidSystemState)
+
+fputs("🤖 ChatGPT Auto-Driver Bot v1.1 已启动\n", stdout)
 fputs("   功能1: 自动点击 Allow 授权按钮\n", stdout)
 fputs("   功能2: 对话停滞时自动发送 \"\(PROMPT_TEXT)\"\n", stdout)
 fputs("   按 Ctrl+C 停止\n\n", stdout)
 fflush(stdout)
 
-// --- 工具函数 ---
+// MARK: - 辅助功能 API 工具
 
 func getStringAttr(_ elem: AXUIElement, _ attr: String) -> String {
     var val: AnyObject?
@@ -69,6 +80,8 @@ func getCGSizeAttr(_ elem: AXUIElement, _ attr: String) -> CGSize? {
     return size
 }
 
+// MARK: - 窗口/元素查找
+
 func findChatGPTApp() -> AXUIElement? {
     let apps = NSWorkspace.shared.runningApplications
     for app in apps {
@@ -86,7 +99,7 @@ func getMainWindow(_ appElem: AXUIElement) -> AXUIElement? {
     return windows.first
 }
 
-// 找右侧聊天面板
+/// 找右侧聊天面板（ChatGPT 的 SplitGroup 右侧区域）
 func findRightPanel(_ elem: AXUIElement) -> AXUIElement? {
     let role = getStringAttr(elem, kAXRoleAttribute as String)
     if role == "AXSplitGroup" {
@@ -104,7 +117,7 @@ func findRightPanel(_ elem: AXUIElement) -> AXUIElement? {
     return nil
 }
 
-// 递归找 Allow 按钮
+/// 递归查找 Allow 授权按钮
 func findAllowButtons(_ elem: AXUIElement, depth: Int) -> [AXUIElement] {
     var results: [AXUIElement] = []
     if depth > 15 { return results }
@@ -128,7 +141,7 @@ func findAllowButtons(_ elem: AXUIElement, depth: Int) -> [AXUIElement] {
     return results
 }
 
-// 找"Stop generating"按钮（说明正在生成中）
+/// 查找 Stop generating 按钮（用于判断是否正在生成）
 func findStopButton(_ elem: AXUIElement, depth: Int) -> AXUIElement? {
     if depth > 12 { return nil }
     let role = getStringAttr(elem, kAXRoleAttribute as String)
@@ -143,13 +156,12 @@ func findStopButton(_ elem: AXUIElement, depth: Int) -> AXUIElement? {
     return nil
 }
 
-// 找输入框 TextArea
+/// 查找聊天输入框
 func findInputArea(_ elem: AXUIElement, depth: Int) -> AXUIElement? {
     if depth > 12 { return nil }
     let role = getStringAttr(elem, kAXRoleAttribute as String)
     let size = getCGSizeAttr(elem, kAXSizeAttribute as String)
     
-    // 输入框是 AXTextArea，且宽度较大（>500）
     if role == "AXTextArea" && size != nil && size!.width > 500 {
         return elem
     }
@@ -159,7 +171,7 @@ func findInputArea(_ elem: AXUIElement, depth: Int) -> AXUIElement? {
     return nil
 }
 
-// 找 Send 按钮
+/// 查找发送按钮
 func findSendButton(_ elem: AXUIElement, depth: Int) -> AXUIElement? {
     if depth > 12 { return nil }
     let role = getStringAttr(elem, kAXRoleAttribute as String)
@@ -176,76 +188,54 @@ func findSendButton(_ elem: AXUIElement, depth: Int) -> AXUIElement? {
     return nil
 }
 
-// 在输入框输入文字
-func typeText(_ text: String, into elem: AXUIElement) -> Bool {
-    // 方法1: 通过 AXValue 设置
-    let err = AXUIElementSetAttributeValue(elem, kAXValueAttribute as CFString, text as CFTypeRef)
-    if err == .success { return true }
-    
-    // 方法2: 先聚焦，再用 CGEvent 模拟键盘输入
-    // 聚焦
-    AXUIElementSetAttributeValue(elem, kAXFocusedAttribute as CFString, true as CFTypeRef)
-    usleep(200000)
-    
-    // 清空已有内容
-    let source = CGEventSource(stateID: .hidSystemState)
-    
-    // Cmd+A 全选
-    let cmdDown = CGEvent(keyboardEventSource: source, virtualKey: 0x37, keyDown: true)
-    let aDown = CGEvent(keyboardEventSource: source, virtualKey: 0x00, keyDown: true)
-    aDown?.flags = .maskCommand
-    
-    let aUp = CGEvent(keyboardEventSource: source, virtualKey: 0x00, keyDown: false)
-    aUp?.flags = .maskCommand
-    let cmdUp = CGEvent(keyboardEventSource: source, virtualKey: 0x37, keyDown: false)
-    
-    cmdDown?.post(tap: .cghidEventTap)
-    aDown?.post(tap: .cghidEventTap)
-    aUp?.post(tap: .cghidEventTap)
-    cmdUp?.post(tap: .cghidEventTap)
-    usleep(100000)
-    
-    // 逐字输入
-    for char in text {
-        let keyCode = char.utf16.first ?? 0
-        let keyDown = CGEvent(keyboardEventSource: source, virtualKey: UInt16(keyCode), keyDown: true)
-        let keyUp = CGEvent(keyboardEventSource: source, virtualKey: UInt16(keyCode), keyDown: false)
-        keyDown?.post(tap: .cghidEventTap)
-        keyUp?.post(tap: .cghidEventTap)
-        usleep(30000)
+// MARK: - 键盘/鼠标操作
+
+/// 发送键盘组合键（如 Cmd+A, Cmd+V）
+func sendKeyCombo(_ keyCode: UInt16, modifier: CGEventFlags = []) {
+    let modDown: CGEvent?
+    if modifier.contains(.maskCommand) {
+        modDown = CGEvent(keyboardEventSource: eventSource, virtualKey: 0x37, keyDown: true)
+        modDown?.post(tap: .cghidEventTap)
     }
     
-    return true
+    let keyDown = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: true)
+    keyDown?.flags = modifier
+    let keyUp = CGEvent(keyboardEventSource: eventSource, virtualKey: keyCode, keyDown: false)
+    keyUp?.flags = modifier
+    
+    keyDown?.post(tap: .cghidEventTap)
+    keyUp?.post(tap: .cghidEventTap)
+    
+    if modifier.contains(.maskCommand) {
+        let modUp = CGEvent(keyboardEventSource: eventSource, virtualKey: 0x37, keyDown: false)
+        modUp?.post(tap: .cghidEventTap)
+    }
 }
 
-// 用粘贴板方式输入（更可靠）
+/// 按 Enter
+func pressEnter() {
+    let keyDown = CGEvent(keyboardEventSource: eventSource, virtualKey: 0x24, keyDown: true)
+    let keyUp = CGEvent(keyboardEventSource: eventSource, virtualKey: 0x24, keyDown: false)
+    keyDown?.post(tap: .cghidEventTap)
+    keyUp?.post(tap: .cghidEventTap)
+}
+
+/// 通过剪贴板粘贴文字到输入框
+@discardableResult
 func pasteText(_ text: String, into elem: AXUIElement) -> Bool {
-    // 保存剪贴板
     let pasteboard = NSPasteboard.general
     let oldContent = pasteboard.string(forType: .string)
     
-    // 写入新内容
     pasteboard.clearContents()
     pasteboard.setString(text, forType: .string)
     
     // 聚焦输入框
     AXUIElementSetAttributeValue(elem, kAXFocusedAttribute as CFString, true as CFTypeRef)
-    usleep(200000)
+    usleep(200_000)
     
-    // Cmd+V 粘贴
-    let source = CGEventSource(stateID: .hidSystemState)
-    let cmdDown = CGEvent(keyboardEventSource: source, virtualKey: 0x37, keyDown: true)
-    let vDown = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true)
-    vDown?.flags = .maskCommand
-    let vUp = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false)
-    vUp?.flags = .maskCommand
-    let cmdUp = CGEvent(keyboardEventSource: source, virtualKey: 0x37, keyDown: false)
-    
-    cmdDown?.post(tap: .cghidEventTap)
-    vDown?.post(tap: .cghidEventTap)
-    vUp?.post(tap: .cghidEventTap)
-    cmdUp?.post(tap: .cghidEventTap)
-    usleep(300000)
+    // Cmd+V
+    sendKeyCombo(0x09, modifier: .maskCommand)
+    usleep(300_000)
     
     // 恢复剪贴板
     if let old = oldContent {
@@ -256,16 +246,8 @@ func pasteText(_ text: String, into elem: AXUIElement) -> Bool {
     return true
 }
 
-// 按 Enter 发送
-func pressEnter() {
-    let source = CGEventSource(stateID: .hidSystemState)
-    let enterDown = CGEvent(keyboardEventSource: source, virtualKey: 0x24, keyDown: true)
-    let enterUp = CGEvent(keyboardEventSource: source, virtualKey: 0x24, keyDown: false)
-    enterDown?.post(tap: .cghidEventTap)
-    enterUp?.post(tap: .cghidEventTap)
-}
-
-// 点击元素
+/// 点击 UI 元素
+@discardableResult
 func clickElement(_ elem: AXUIElement) -> Bool {
     let err = AXUIElementPerformAction(elem, kAXPressAction as CFString)
     if err == .success { return true }
@@ -276,22 +258,21 @@ func clickElement(_ elem: AXUIElement) -> Bool {
         point.y += size.height / 2
     }
     
-    let source = CGEventSource(stateID: .hidSystemState)
-    let mouseDown = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left)
-    let mouseUp = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)
+    let mouseDown = CGEvent(mouseEventSource: eventSource, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left)
+    let mouseUp = CGEvent(mouseEventSource: eventSource, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left)
     mouseDown?.post(tap: .cghidEventTap)
-    usleep(50000)
+    usleep(50_000)
     mouseUp?.post(tap: .cghidEventTap)
     return true
 }
 
-// --- 主循环 ---
+// MARK: - 主循环
 
 let dateFormatter = DateFormatter()
 dateFormatter.dateFormat = "HH:mm:ss"
 var heartbeat = 0
 
-while true {
+while isRunning {
     let now = Date()
     let ts = dateFormatter.string(from: now)
     
@@ -322,72 +303,51 @@ while true {
         let isGenerating = findStopButton(panel, depth: 0) != nil
         
         if isGenerating {
-            // 正在生成中，重置计数
             idleCount = 0
             lastActionTime = now
         } else {
-            // 没在生成，也没发现 Allow
             idleCount += 1
             
             if idleCount >= IDLE_THRESHOLD {
                 let timeSinceLastSend = now.timeIntervalSince(lastSendTime)
                 
                 if timeSinceLastSend > MIN_SEND_INTERVAL {
-                    // 对话停滞，发送推动消息
                     if let inputArea = findInputArea(panel, depth: 0) {
                         fputs("[\(ts)] 📝 对话停滞，发送推动消息: \"\(PROMPT_TEXT)\"\n", stdout)
                         fflush(stdout)
                         
                         // 聚焦输入框
                         AXUIElementSetAttributeValue(inputArea, kAXFocusedAttribute as CFString, true as CFTypeRef)
-                        usleep(300000)
+                        usleep(300_000)
                         
-                        // 清空输入框
-                        AXUIElementSetAttributeValue(inputArea, kAXValueAttribute as CFString, "" as CFTypeRef)
-                        usleep(100000)
-                        
-                        // 用 AXValue 设置文本
-                        let setErr = AXUIElementSetAttributeValue(inputArea, kAXValueAttribute as CFString, PROMPT_TEXT as CFTypeRef)
-                        
+                        // 清空并写入文本
+                        let setErr = AXUIElementSetAttributeValue(inputArea, kAXValueAttribute as CFString, "" as CFTypeRef)
                         if setErr == .success {
-                            usleep(200000)
-                            
-                            // 先尝试点击 Send 按钮
-                            if let sendBtn = findSendButton(panel, depth: 0) {
-                                clickElement(sendBtn)
-                                fputs("[\(ts)] ✅ 已点击发送按钮\n", stdout)
-                            } else {
-                                // 按 Enter 发送
-                                pressEnter()
-                                fputs("[\(ts)] ✅ 已按 Enter 发送\n", stdout)
-                            }
-                            
-                            sendCount += 1
-                            lastSendTime = now
-                            lastActionTime = now
+                            usleep(100_000)
+                            AXUIElementSetAttributeValue(inputArea, kAXValueAttribute as CFString, PROMPT_TEXT as CFTypeRef)
+                            usleep(200_000)
                         } else {
-                            // AXValue 设置失败，用粘贴板方式
-                            fputs("[\(ts)] ⚠️ AXValue设置失败，尝试粘贴板方式\n", stdout)
-                            fflush(stdout)
-                            
-                            if pasteText(PROMPT_TEXT, into: inputArea) {
-                                usleep(300000)
-                                if let sendBtn = findSendButton(panel, depth: 0) {
-                                    clickElement(sendBtn)
-                                } else {
-                                    pressEnter()
-                                }
-                                sendCount += 1
-                                lastSendTime = now
-                                lastActionTime = now
-                                fputs("[\(ts)] ✅ 粘贴板发送成功\n", stdout)
-                            }
+                            // 退路：粘贴板方式
+                            pasteText(PROMPT_TEXT, into: inputArea)
                         }
+                        
+                        // 发送
+                        if let sendBtn = findSendButton(panel, depth: 0) {
+                            clickElement(sendBtn)
+                            fputs("[\(ts)] ✅ 已点击发送按钮\n", stdout)
+                        } else {
+                            pressEnter()
+                            fputs("[\(ts)] ✅ 已按 Enter 发送\n", stdout)
+                        }
+                        
+                        sendCount += 1
+                        lastSendTime = now
+                        lastActionTime = now
                         fflush(stdout)
                     }
                 }
                 
-                idleCount = 0  // 重置，等下一个周期
+                idleCount = 0
             }
         }
     }
@@ -401,3 +361,5 @@ while true {
     
     usleep(CHECK_INTERVAL)
 }
+
+fputs("\n🛑 机器人已停止，共点击授权 \(clickCount) 次，推动发送 \(sendCount) 次\n", stdout)
