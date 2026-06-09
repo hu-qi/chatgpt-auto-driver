@@ -1,0 +1,57 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build chatgpt_auto_driver
+    runs-on: macos-14
+    strategy:
+      matrix:
+        arch: [arm64, x86_64]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: |
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            swiftc chatgpt_auto_driver.swift -o chatgpt_auto_driver
+          else
+            swiftc -target x86_64-apple-macosx13.0 chatgpt_auto_driver.swift -o chatgpt_auto_driver
+          fi
+          file chatgpt_auto_driver
+
+      - name: Package
+        run: |
+          chmod +x chatgpt_auto_driver
+          zip -j "chatgpt_auto_driver-${{ matrix.arch }}.zip" chatgpt_auto_driver
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chatgpt_auto_driver-${{ matrix.arch }}
+          path: chatgpt_auto_driver-${{ matrix.arch }}.zip
+
+  release:
+    name: Create Release
+    needs: [build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/**/*.zip
+          generate_release_notes: true
+          make_latest: true
